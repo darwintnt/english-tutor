@@ -152,6 +152,7 @@
   }
 
   function toggleRecording() {
+    if (isPaused) stopPlayback()
     if (isProcessingTurn || isPlayingTTS) return
 
     if (isRecording) {
@@ -496,51 +497,66 @@
       setStatus('idle')
     }
 
-    await currentAudio.play()
+    try {
+      await currentAudio.play()
+    } catch (err) {
+      failPlayback(err)
+    }
   }
 
-  async function playMessageAudio(msg: Message) {
-    if (isPlayingTTS && playingMessageId === msg.id) {
-      currentAudio?.pause()
-      isPaused = true
-      setStatus('idle')
-      return
-    }
-    if (currentAudio && playingMessageId !== msg.id) {
+  /** Drops the current audio and releases the mic, whoever started the playback. */
+  function stopPlayback() {
+    if (currentAudio) {
+      currentAudio.onended = null
+      currentAudio.onerror = null
       currentAudio.pause()
       currentAudio = null
     }
+    playingMessageId = null
+    isPlayingTTS = false
+    isPaused = false
+    isProcessingTurn = false
+  }
+
+  function failPlayback(err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err)
+    log('error', `Playback error: ${msg}`)
+    stopPlayback()
+    setError(`Could not play the audio: ${msg}`)
+    setStatus('error')
+  }
+
+  async function playMessageAudio(msg: Message) {
+    stopPlayback()
     setStatus('speaking')
     isPlayingTTS = true
-    isPaused = false
     playingMessageId = msg.id
 
-    const { audioUrl } = await generateTTS(msg.content)
-    currentAudio = new Audio(audioUrl)
-    currentAudio.playbackRate = $speed
+    try {
+      const { audioUrl } = await generateTTS(msg.content)
+      if (playingMessageId !== msg.id) return // stopped while the audio was loading
 
-    currentAudio.onended = () => {
-      revokeTTSUrl(audioUrl)
-      currentAudio = null
-      playingMessageId = null
-      isPlayingTTS = false
-      isPaused = false
-      setStatus('idle')
+      const audio = new Audio(audioUrl)
+      audio.playbackRate = $speed
+      const finish = () => {
+        revokeTTSUrl(audioUrl)
+        stopPlayback()
+        setStatus('idle')
+      }
+      audio.onended = finish
+      audio.onerror = finish
+      currentAudio = audio
+
+      if (!isPaused) await audio.play()
+    } catch (err) {
+      if (playingMessageId === msg.id) failPlayback(err)
     }
-
-    currentAudio.onerror = () => {
-      revokeTTSUrl(audioUrl)
-      currentAudio = null
-      playingMessageId = null
-      isPlayingTTS = false
-      isPaused = false
-      setStatus('idle')
-    }
-
-    await currentAudio.play()
   }
 
   function togglePlayPause(msg: Message) {
+    // No audio yet: the turn is still being recorded, transcribed or answered
+    if (isRecording || (isProcessingTurn && !currentAudio)) return
+
     if (isPaused && playingMessageId === msg.id) {
       currentAudio?.play()
       isPaused = false
@@ -549,12 +565,7 @@
       currentAudio?.pause()
       isPaused = true
       setStatus('idle')
-    } else if (currentAudio && playingMessageId !== msg.id) {
-      currentAudio.pause()
-      currentAudio = null
-      isPaused = false
-      playMessageAudio(msg)
-    } else if (!currentAudio) {
+    } else {
       playMessageAudio(msg)
     }
   }
@@ -690,13 +701,8 @@
       if (mediaRecorder.state !== 'inactive') mediaRecorder.stop()
       mediaRecorder = null
     }
-    if (currentAudio) {
-      currentAudio.pause()
-      currentAudio.src = ''
-      currentAudio = null
-    }
+    stopPlayback()
     isRecording = false
-    isProcessingTurn = false
     pendingTTS = null
     retry = null
   }
