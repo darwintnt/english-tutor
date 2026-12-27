@@ -5,9 +5,27 @@
   import { generateTTS, revokeTTSUrl } from '../services/tts'
   import { usageStore } from '../stores/usage'
   import { API_CONFIG } from '../config/api'
+  import {
+    applyAttempt,
+    createRetry,
+    isRetryDone,
+    parseTurn,
+    SYSTEM_PROMPT,
+    type Retry,
+  } from '../services/coaching'
+  import RetryCard from './RetryCard.svelte'
 
-  const { currentSession, status, speed, setStatus, addMessage, setError, error, addCorrection } =
-    appStore
+  const {
+    currentSession,
+    status,
+    speed,
+    setStatus,
+    addMessage,
+    setError,
+    error,
+    addCorrection,
+    setCorrectionOutcome,
+  } = appStore
 
   let conversation: Message[] = []
   let audioChunks: Blob[] = []
@@ -19,6 +37,7 @@
   let isPaused = false
   let playingMessageId: string | null = null
   let isRecording = false
+  let retry: Retry | null = null
   let sessionActive = false
   let showDebug = false
   let logs: { time: string; level: 'info' | 'error' | 'warn'; msg: string }[] = []
@@ -214,6 +233,7 @@
       const formData = new FormData()
       formData.append('file', audioBlob, 'audio.mp4')
       formData.append('model', API_CONFIG.whisperModel)
+      if (retry) formData.append('language', 'en')
 
       const response = await fetch('https://api.groq.com/openai/v1/audio/transcriptions', {
         method: 'POST',
@@ -235,6 +255,12 @@
         log('warn', 'Empty transcript, returning to idle')
         isProcessingTurn = false
         setStatus('idle')
+        return
+      }
+
+      if (!sessionActive) return
+      if (retry) {
+        await handleRetryAttempt(retry, transcript)
         return
       }
 
@@ -261,27 +287,7 @@
     }
 
     try {
-      // Strip correction lines from assistant history: they are UI-only and
-      // polluting the context makes the LLM imitate free text instead of JSON.
-      const messages = conversation.map((m) => ({
-        role: m.role,
-        content: m.role === 'assistant' ? m.content.split('\n\n📝')[0] : m.content,
-      }))
-
-      const systemPrompt = `You are a friendly, concise English conversation tutor.
-
-IMPORTANT: You MUST correct grammar and pronunciation errors.
-
-Respond ONLY with a JSON object (no markdown fences, no extra text) with this exact shape:
-{"reply": "<your English response>", "corrections": [{"original": "<the user's exact wrong words>", "corrected": "<the correct English>"}]}
-
-RULES:
-1. Keep "reply" SHORT — 1 to 3 sentences max.
-2. Ask ONE follow-up question at the end of "reply" to keep the conversation going.
-3. If user speaks Spanish, encourage them to try in English but reply in English.
-4. ALWAYS include one entry in "corrections" per grammar error when the user writes in English (quote the user's exact wrong words). Use an empty array [] if there are no errors.
-5. If the user says goodbye, say a warm farewell in "reply" and end.
-6. If you don't understand, put the request to repeat in "reply" (e.g. "I didn't quite catch that, could you say it again?").`
+      const messages = conversation.map((m) => ({ role: m.role, content: m.content }))
 
       log('info', 'Sending to LLM...')
       const response = await fetch('https://api.groq.com/openai/v1/chat/completions', {
@@ -293,12 +299,12 @@ RULES:
         body: JSON.stringify({
           model: API_CONFIG.llmModel,
           messages: [
-            { role: 'system', content: systemPrompt },
+            { role: 'system', content: SYSTEM_PROMPT },
             ...messages,
             { role: 'user', content: userText },
           ],
           temperature: 0.7,
-          max_tokens: 1024,
+          max_tokens: 1536,
           response_format: { type: 'json_object' },
         }),
       })
@@ -312,44 +318,31 @@ RULES:
       const rawContent = data.choices[0]?.message?.content ?? ''
       usageStore.trackLLM()
 
-      let reply = rawContent
-      const corrections: { original: string; corrected: string }[] = []
-      try {
-        const parsed = JSON.parse(rawContent) as {
-          reply?: unknown
-          corrections?: { original?: unknown; corrected?: unknown }[]
-        }
-        if (typeof parsed.reply === 'string' && parsed.reply.trim()) reply = parsed.reply.trim()
-        for (const c of parsed.corrections ?? []) {
-          if (
-            typeof c.original === 'string' &&
-            c.original.trim() &&
-            typeof c.corrected === 'string' &&
-            c.corrected.trim()
-          ) {
-            corrections.push({ original: c.original.trim(), corrected: c.corrected.trim() })
-          }
-        }
-      } catch {
-        log('warn', 'LLM returned non-JSON output, using raw text')
-      }
-      log('info', `LLM response: "${reply.substring(0, 50)}..."`)
+      const { reply, corrections } = parseTurn(rawContent)
+      log(
+        'info',
+        `LLM response: "${reply.substring(0, 50)}..." (${corrections.length} corrections)`
+      )
+      if (!sessionActive) return
 
-      let content = reply
-      if (corrections.length > 0) {
-        content += `\n\n📝 ${corrections.map((c) => `"${c.original}" → "${c.corrected}"`).join('\n')}`
+      if (corrections.length === 0) {
+        await deliverReply(reply)
+        return
       }
-      addMessage({ role: 'assistant', content })
-      for (const c of corrections) {
-        addCorrection({
-          original: c.original,
-          corrected: c.corrected,
-          explanation: `Corrección: "${c.original}" → "${c.corrected}"`,
-        })
-      }
-      playingMessageId = conversation[conversation.length - 1]?.id
-      log('info', 'Generating TTS...')
-      await playTTS(reply)
+
+      retry = createRetry(
+        reply,
+        corrections.map((c) => ({
+          ...c,
+          id: addCorrection({
+            original: c.original,
+            corrected: c.corrected,
+            explanation: c.explanation,
+          }),
+        }))
+      )
+      isProcessingTurn = false
+      setStatus('idle')
     } catch (err) {
       log('error', `LLM error: ${err instanceof Error ? err.message : String(err)}`)
       isProcessingTurn = false
@@ -357,6 +350,53 @@ RULES:
       setStatus('error')
       setTimeout(() => setStatus('idle'), 2000)
     }
+  }
+
+  async function deliverReply(reply: string, corrections: Message['corrections'] = []) {
+    retry = null
+    pendingTTS = null // a blocked answer must not play in place of the reply
+    addMessage({ role: 'assistant', content: reply, corrections })
+    playingMessageId = conversation[conversation.length - 1]?.id
+    log('info', 'Generating TTS...')
+    await playTTS(reply)
+  }
+
+  async function handleRetryAttempt(current: Retry, transcript: string) {
+    const next = applyAttempt(current, transcript)
+    if (isRetryDone(next)) {
+      await finishRetry(next)
+      return
+    }
+    retry = next
+    await playAnswers(next)
+  }
+
+  async function finishRetry(done: Retry) {
+    for (const { id, outcome } of done.items) {
+      setCorrectionOutcome(id, outcome ?? 'skipped')
+    }
+    await deliverReply(
+      done.reply,
+      done.items.map(({ original, corrected }) => ({ original, corrected }))
+    )
+  }
+
+  async function playAnswers(current: Retry) {
+    const pending = current.items.filter((item) => !item.outcome)
+    await playTTS(pending.map((item) => item.corrected).join('. '))
+  }
+
+  // Both run from a tap while the learner is expected to speak
+  function skipRetry() {
+    if (!retry || isProcessingTurn || isRecording) return
+    isProcessingTurn = true
+    finishRetry(retry)
+  }
+
+  function listenToAnswers() {
+    if (!retry || isProcessingTurn || isRecording) return
+    isProcessingTurn = true
+    playAnswers(retry)
   }
 
   async function playTTS(text: string) {
@@ -658,6 +698,7 @@ RULES:
     isRecording = false
     isProcessingTurn = false
     pendingTTS = null
+    retry = null
   }
 
   function endConversation() {
@@ -818,6 +859,17 @@ RULES:
               {msg.content}
             {/if}
           </p>
+          {#if msg.corrections?.length}
+            <div class="text-xs mt-2 pt-2 border-t border-zinc-800 space-y-1">
+              {#each msg.corrections as correction}
+                <p>
+                  <span class="text-zinc-500 line-through">{correction.original}</span>
+                  <span class="text-zinc-600 mx-1">→</span>
+                  <span class="text-emerald-400">{correction.corrected}</span>
+                </p>
+              {/each}
+            </div>
+          {/if}
           {#if msg.role === 'assistant' && ipaMessageId === msg.id && ipaCache.get(msg.id)}
             <p class="text-xs text-zinc-400 mt-1 font-mono border-t border-zinc-700/50 pt-1">
               {ipaCache.get(msg.id)}
@@ -941,6 +993,15 @@ RULES:
         </div>
       </div>
     {/each}
+
+    {#if retry}
+      <RetryCard
+        {retry}
+        disabled={$status === 'listening' || $status === 'processing' || $status === 'speaking'}
+        onListen={listenToAnswers}
+        onSkip={skipRetry}
+      />
+    {/if}
   </div>
 
   <!-- Error Banner -->
@@ -961,6 +1022,8 @@ RULES:
           Processing...
         {:else if $status === 'speaking'}
           Playing...
+        {:else if retry}
+          Tap to say it again
         {:else}
           Tap to speak
         {/if}

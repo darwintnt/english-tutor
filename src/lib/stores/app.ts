@@ -1,5 +1,13 @@
 import { writable } from 'svelte/store'
-import type { AppScreen, ConversationStatus, Session, Message, Correction, Speed } from '../types'
+import type {
+  AppScreen,
+  ConversationStatus,
+  Session,
+  Message,
+  Correction,
+  RetryOutcome,
+  Speed,
+} from '../types'
 
 const STORAGE_KEY = 'english-tutor-sessions'
 
@@ -79,7 +87,8 @@ function createAppStore() {
     })
   }
 
-  function addCorrection(correction: Omit<Correction, 'id' | 'timestamp'>) {
+  function addCorrection(correction: Omit<Correction, 'id' | 'timestamp'>): string {
+    const id = crypto.randomUUID()
     currentSession.update((s) => {
       if (!s) return s
       return {
@@ -88,10 +97,21 @@ function createAppStore() {
           ...s.corrections,
           {
             ...correction,
-            id: crypto.randomUUID(),
+            id,
             timestamp: Date.now(),
           },
         ],
+      }
+    })
+    return id
+  }
+
+  function setCorrectionOutcome(id: string, outcome: RetryOutcome) {
+    currentSession.update((s) => {
+      if (!s) return s
+      return {
+        ...s,
+        corrections: s.corrections.map((c) => (c.id === id ? { ...c, outcome } : c)),
       }
     })
   }
@@ -116,6 +136,7 @@ function createAppStore() {
     goHome,
     addMessage,
     addCorrection,
+    setCorrectionOutcome,
     addTopic,
     setStatus: status.set,
     setError: error.set,

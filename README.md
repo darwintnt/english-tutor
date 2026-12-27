@@ -6,7 +6,8 @@ A PWA that acts as your personal AI English conversation tutor. Speak freely, ge
 
 - **PIN protection** — App access secured with a PIN code (configurable via env var)
 - **Push-to-talk** — Tap to record, tap to stop, full control over when you speak
-- **Real-time corrections** — Grammar mistakes are caught and explained in Spanish at the end of each turn
+- **Self-repair practice** — When you make a mistake you get a hint in Spanish and say the sentence again before the chat moves on. If it is still wrong, you hear the answer and get one more try
+- **Session summary** — Every correction, explained in Spanish, with whether you fixed it yourself
 - **Adjustable speed** — Listen at 0.75x, 1x, 1.25x, or 1.5x speed
 - **Installable PWA** — Works on iPhone, Android, and desktop as a native app
 - **Multiple TTS providers** — Choose between Groq or Google Cloud TTS
@@ -17,8 +18,8 @@ A PWA that acts as your personal AI English conversation tutor. Speak freely, ge
 
 ```
 You speak → Groq Whisper (STT) → LLaMA 3.3 (Groq) → TTS (provider) → You hear the response
-                              ↓
-                    Correction in Spanish (if errors)
+                                        ↓ (if errors)          ↑
+                          Hint in Spanish → You say it again ──┘
 ```
 
 ## Tech Stack
@@ -77,7 +78,14 @@ npm run dev
 
 Open `http://localhost:5173` in your browser.
 
-### 4. Install as PWA
+### 4. Test
+
+```bash
+npm test        # Node 22.18+
+npm run check
+```
+
+### 5. Install as PWA
 
 - **Desktop**: Chrome/Edge → three dots menu → "Install English Coach"
 - **iPhone**: Safari → Share button → "Add to Home Screen"
@@ -104,6 +112,7 @@ src/
 │   │   └── tts.ts               # TTS provider abstraction
 │   ├── services/
 │   │   ├── tts.ts               # TTS generation (Groq, Google)
+│   │   ├── coaching.ts          # Tutor prompt, correction parsing, retry rules
 │   │   └── api-health.ts        # API health check
 │   ├── stores/
 │   │   ├── app.ts               # Global state (screen, session, speed)
@@ -113,6 +122,7 @@ src/
 │       ├── AuthScreen.svelte     # PIN entry screen
 │       ├── Home.svelte           # Start screen + speed selector + usage bar
 │       ├── Conversation.svelte   # Main conversation loop + debug panel
+│       ├── RetryCard.svelte      # Hint, answer and skip controls for a retry
 │       └── EndSession.svelte     # Session summary
 .env.example                      # Environment variables template
 vite.config.ts                    # Vite + PWA configuration
@@ -126,7 +136,7 @@ vite.config.ts                    # Vite + PWA configuration
 4. Speak about any topic
 5. Tap the **stop button** to send
 6. The AI responds and asks follow-up questions
-7. If you make a mistake, you'll get a correction in Spanish at the end
+7. If you make a mistake, read the hint and say the sentence again (or tap **Skip**). You get two tries, and up to two errors per turn; the rest go to the summary
 8. Adjust speech speed with the slider at the bottom
 9. Say "goodbye" or tap **End** when done
 

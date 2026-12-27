@@ -1,5 +1,13 @@
 <script lang="ts">
   import { appStore } from '../stores/app'
+  import type { RetryOutcome } from '../types'
+
+  const OUTCOME_LABELS: Record<RetryOutcome, string> = {
+    'self-corrected': 'You fixed it yourself',
+    repeated: 'Fixed after hearing the answer',
+    missed: 'Needs more practice',
+    skipped: 'Skipped',
+  }
 
   const { currentSession, goHome, startSession } = appStore
 
@@ -71,7 +79,12 @@
               <div class="p-4 bg-zinc-950 rounded-lg border border-zinc-800 space-y-2">
                 <p class="text-sm text-zinc-500 italic">"{correction.original}"</p>
                 <p class="text-sm text-emerald-500 font-medium">{correction.corrected}</p>
-                <p class="text-xs text-zinc-600">{correction.explanation}</p>
+                {#if correction.explanation}
+                  <p class="text-xs text-zinc-500" lang="es">{correction.explanation}</p>
+                {/if}
+                {#if correction.outcome}
+                  <p class="text-xs text-zinc-400">{OUTCOME_LABELS[correction.outcome]}</p>
+                {/if}
               </div>
             {/each}
           </div>

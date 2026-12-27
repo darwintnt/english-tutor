@@ -8,7 +8,10 @@ export interface Message {
   content: string
   timestamp: number
   transcript?: string
+  corrections?: Pick<Correction, 'original' | 'corrected'>[]
 }
+
+export type RetryOutcome = 'self-corrected' | 'repeated' | 'missed' | 'skipped'
 
 export interface Correction {
   id: string
@@ -16,6 +19,7 @@ export interface Correction {
   corrected: string
   explanation: string
   timestamp: number
+  outcome?: RetryOutcome // missing when the error was never practiced
 }
 
 export interface Session {
